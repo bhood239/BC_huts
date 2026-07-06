@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BC Backcountry Huts</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  html, body { height: 100%; margin: 0; font-family: system-ui, sans-serif; }
+  #app { display: flex; height: 100%; }
+  #sidebar { width: 320px; display: flex; flex-direction: column; border-right: 1px solid #ccc; }
+  #map { flex: 1; }
+  #sidebar header { padding: 10px; border-bottom: 1px solid #ccc; }
+  #sidebar h1 { font-size: 16px; margin: 0 0 8px; }
+  #sidebar button { padding: 6px 10px; cursor: pointer; }
+  #status { font-size: 12px; color: #555; margin-top: 6px; min-height: 1.2em; }
+  #hutlist { flex: 1; overflow-y: auto; margin: 0; padding: 0; list-style: none; }
+  #hutlist li { padding: 8px 10px; border-bottom: 1px solid #eee; cursor: pointer; }
+  #hutlist li:hover { background: #f0f4f8; }
+  #hutlist li.selected { background: #dbeafe; }
+  #hutlist .name { font-weight: 600; }
+  #hutlist .meta { font-size: 12px; color: #666; }
+  #routeinfo { padding: 8px 10px; font-size: 13px; border-top: 1px solid #ccc; background: #fafafa; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="sidebar">
+    <header>
+      <h1>BC Backcountry Huts (OSM)</h1>
+      <button id="loadBtn">Load huts in view</button>
+      <button id="startBtn">Set start point</button>
+      <div id="status">Pan/zoom to an area, then load huts. Set a start point to get driving routes.</div>
+    </header>
+    <ul id="hutlist"></ul>
+    <div id="routeinfo">No route yet.</div>
+  </div>
+  <div id="map"></div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const map = L.map('map').setView([50.6, -122.5], 7); // BC
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19,
+  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+}).addTo(map);
+
+const status = document.getElementById('status');
+const hutlist = document.getElementById('hutlist');
+const routeinfo = document.getElementById('routeinfo');
+
+const hutLayer = L.layerGroup().addTo(map);
+const routeLayer = L.layerGroup().addTo(map);
+let huts = [];          // {id, name, lat, lon, tags, marker, li}
+let startMarker = null;
+let settingStart = false;
+let selectedHut = null;
+
+// --- Load huts via Overpass ---
+document.getElementById('loadBtn').onclick = async () => {
+  const b = map.getBounds();
+  const bbox = [b.getSouth(), b.getWest(), b.getNorth(), b.getEast()].join(',');
+  const query = `[out:json][timeout:30];
+    nwr["tourism"~"^(wilderness_hut|alpine_hut)$"](${bbox});
+    out center;`;
+  status.textContent = 'Loading huts…';
+  try {
+    const res = await fetch('https://overpass-api.de/api/interpreter', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'data=' + encodeURIComponent(query)
+    });
+    if (!res.ok) throw new Error('Overpass error ' + res.status);
+    const data = await res.json();
+    renderHuts(data.elements);
+  } catch (e) {
+    status.textContent = 'Failed to load huts: ' + e.message;
+  }
+};
+
+function renderHuts(elements) {
+  hutLayer.clearLayers();
+  hutlist.innerHTML = '';
+  huts = elements.map(el => {
+    const lat = el.lat ?? el.center.lat, lon = el.lon ?? el.center.lon;
+    const tags = el.tags || {};
+    const name = tags.name || '(unnamed hut)';
+    const hut = { id: el.type + el.id, name, lat, lon, tags };
+
+    hut.marker = L.marker([lat, lon]).addTo(hutLayer)
+      .bindPopup(popupHtml(hut))
+      .on('click', () => selectHut(hut, false));
+
+    const li = document.createElement('li');
+    li.innerHTML = `<div class="name">${name}</div>
+      <div class="meta">${tags.tourism}${tags.operator ? ' · ' + tags.operator : ''}</div>`;
+    li.onclick = () => selectHut(hut, true);
+    hut.li = li;
+    hutlist.appendChild(li);
+    return hut;
+  });
+  status.textContent = huts.length + ' huts found in view.';
+}
+
+function popupHtml(hut) {
+  const t = hut.tags;
+  const rows = ['tourism', 'operator', 'capacity', 'fee', 'shelter_type', 'website']
+    .filter(k => t[k])
+    .map(k => `${k}: ${k === 'website' ? `<a href="${t[k]}" target="_blank">${t[k]}</a>` : t[k]}`)
+    .join('<br>');
+  const osmUrl = `https://www.openstreetmap.org/${hut.id.replace(/^(node|way|relation)/, '$1/')}`;
+  return `<b>${hut.name}</b><br>${rows}${rows ? '<br>' : ''}<a href="${osmUrl}" target="_blank">View on OSM</a>`;
+}
+
+function selectHut(hut, zoom) {
+  if (selectedHut) selectedHut.li.classList.remove('selected');
+  selectedHut = hut;
+  hut.li.classList.add('selected');
+  hut.li.scrollIntoView({ block: 'nearest' });
+  if (zoom) map.setView([hut.lat, hut.lon], 14);
+  hut.marker.openPopup();
+  routeToHut(hut);
+}
+
+// --- Start point ---
+document.getElementById('startBtn').onclick = () => {
+  settingStart = true;
+  status.textContent = 'Click the map to place your start point.';
+};
+
+map.on('click', e => {
+  if (!settingStart) return;
+  settingStart = false;
+  if (startMarker) startMarker.remove();
+  startMarker = L.circleMarker(e.latlng, { radius: 8, color: 'green', fillOpacity: 0.8 })
+    .addTo(map).bindTooltip('Start');
+  status.textContent = 'Start point set. Click a hut to route.';
+  if (selectedHut) routeToHut(selectedHut);
+});
+
+// --- Routing via public OSRM (car profile includes highway=track / FSRs) ---
+async function routeToHut(hut) {
+  routeLayer.clearLayers();
+  if (!startMarker) { routeinfo.textContent = 'Set a start point to see a route.'; return; }
+  const s = startMarker.getLatLng();
+  routeinfo.textContent = 'Routing…';
+  try {
+    const url = `https://router.project-osrm.org/route/v1/driving/${s.lng},${s.lat};${hut.lon},${hut.lat}?overview=full&geometries=geojson`;
+    const res = await fetch(url);
+    const data = await res.json();
+    if (data.code !== 'Ok' || !data.routes.length) throw new Error(data.code || 'no route');
+    const route = data.routes[0];
+    const coords = route.geometry.coordinates.map(([lng, lat]) => [lat, lng]);
+    L.polyline(coords, { color: '#1d4ed8', weight: 4 }).addTo(routeLayer);
+
+    // OSRM snaps to nearest drivable way; dashed line covers the gap from road-end to hut
+    const end = coords[coords.length - 1];
+    const gapM = map.distance(end, [hut.lat, hut.lon]);
+    if (gapM > 30) {
+      L.polyline([end, [hut.lat, hut.lon]], { color: '#dc2626', weight: 3, dashArray: '6 8' })
+        .addTo(routeLayer)
+        .bindTooltip(`~${(gapM / 1000).toFixed(1)} km off-road to hut`);
+    }
+    routeinfo.innerHTML = `<b>${hut.name}</b><br>
+      Drive: ${(route.distance / 1000).toFixed(1)} km, ~${Math.round(route.duration / 60)} min` +
+      (gapM > 30 ? `<br>Then ~${(gapM / 1000).toFixed(1)} km straight-line beyond road end (dashed red).` : '');
+    map.fitBounds(L.latLngBounds(coords).extend([hut.lat, hut.lon]), { padding: [30, 30] });
+  } catch (e) {
+    routeinfo.textContent = 'Routing failed: ' + e.message;
+  }
+}
+</script>
+</body>
+</html>
